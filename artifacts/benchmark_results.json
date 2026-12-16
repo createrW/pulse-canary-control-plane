@@ -1,0 +1,12 @@
+{
+  "concurrent_workers": 16,
+  "total_requests": 100000,
+  "throughput_req_per_sec": 1085535.7560226256,
+  "route_decision_p50_ns": 140,
+  "route_decision_p99_ns": 3043,
+  "canary_20pct_observed": 20.011,
+  "fault_injection_final_state": "rolled_back",
+  "fault_rollback_reason": "p99 latency ratio 3.50x \u003e 2.00x",
+  "samples_to_rollback": 40,
+  "final_canary_share_pct": 0
+}
