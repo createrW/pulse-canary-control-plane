@@ -1,0 +1,404 @@
+{{- if and .Values.spiffe.enabled (not .Values.tls.enabled) }}
+{{- fail "spiffe.enabled requires tls.enabled" }}
+{{- end }}
+{{- if and .Values.service.grpcTLS (not .Values.tls.enabled) }}
+{{- fail "service.grpcTLS requires tls.enabled" }}
+{{- end }}
+{{- if and .Values.service.grpcTLS (not .Values.service.grpcPort) }}
+{{- fail "service.grpcTLS requires service.grpcPort" }}
+{{- end }}
+{{- if and .Values.grpcRoute.enabled (not .Values.service.grpcPort) }}
+{{- fail "grpcRoute.enabled requires service.grpcPort" }}
+{{- end }}
+{{- if and .Values.grpcBackends (not .Values.service.grpcPort) }}
+{{- fail "grpcBackends requires service.grpcPort" }}
+{{- end }}
+{{- if and .Values.spiffe.backendMTLS (not .Values.spiffe.enabled) }}
+{{- fail "spiffe.backendMTLS requires spiffe.enabled" }}
+{{- end }}
+{{- if and .Values.spiffe.backendIDs (not .Values.spiffe.backendMTLS) }}
+{{- fail "spiffe.backendIDs requires spiffe.backendMTLS" }}
+{{- end }}
+{{- if and .Values.cacheOptions.ca.secretName .Values.cacheOptions.ca.configMapName }}
+{{- fail "cacheOptions.ca.secretName and cacheOptions.ca.configMapName are mutually exclusive" }}
+{{- end }}
+{{- if and .Values.redis.tls.enabled (not .Values.redis.enabled) }}
+{{- fail "redis.tls.enabled requires redis.enabled" }}
+{{- end }}
+{{- if and .Values.redis.tls.enabled .Values.cache }}
+{{- fail "redis.tls.enabled conflicts with cache" }}
+{{- end }}
+{{- if and (include "podinfo.otelSamplerArg" .) (not .Values.otel.sampler) }}
+{{- fail "otel.samplerArg requires otel.sampler" }}
+{{- end }}
+{{- $podAnnotations := dict "prometheus.io/scrape" "true" "prometheus.io/port" .Values.service.httpPort }}
+{{- with include "podinfo.prefix" . }}
+{{- $_ := set $podAnnotations "prometheus.io/path" (printf "%s/metrics" .) }}
+{{- end }}
+{{- range $key, $value := .Values.podAnnotations }}
+{{- $_ := set $podAnnotations $key $value }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ template "podinfo.fullname" . }}
+  namespace: {{ include "podinfo.namespace" . | quote }}
+  labels:
+    {{- include "podinfo.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.hpa.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "podinfo.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "podinfo.selectorLabels" . | nindent 8 }}
+      annotations:
+        {{- range $key, $value := $podAnnotations }}
+        {{ $key }}: {{ include "podinfo.scalar" $value | quote }}
+        {{- end }}
+    spec:
+      terminationGracePeriodSeconds: 30
+      serviceAccountName: {{ include "podinfo.serviceAccountName" . | quote }}
+      {{- if .Values.image.pullSecrets }}
+      imagePullSecrets: {{ toYaml .Values.image.pullSecrets | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: {{ .Chart.Name }}
+          image: {{ include "podinfo.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.securityContext }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- else if (or .Values.service.hostPort .Values.tls.hostPort) }}
+          securityContext:
+            allowPrivilegeEscalation: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - NET_BIND_SERVICE
+          {{- end }}
+          command:
+            - ./podinfo
+            - --port={{ .Values.service.httpPort | default 9898 }}
+            - --prefix={{ .Values.prefix | default "/" }}
+            {{- if .Values.host }}
+            - --host={{ .Values.host }}
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - --secure-port={{ .Values.tls.port }}
+            {{- end }}
+            {{- if .Values.spiffe.enabled }}
+            - --spiffe-endpoint-socket={{ .Values.spiffe.endpointSocket }}
+            {{- range .Values.spiffe.authorizedIDs }}
+            - --spiffe-authorized-ids={{ . }}
+            {{- end }}
+            {{- if .Values.spiffe.backendMTLS }}
+            - --spiffe-backend-mtls
+            {{- range .Values.spiffe.backendIDs }}
+            - --spiffe-backend-ids={{ . }}
+            {{- end }}
+            {{- end }}
+            {{- else if .Values.tls.certPath }}
+            - --cert-path={{ .Values.tls.certPath }}
+            {{- end }}
+            {{- if .Values.service.metricsPort }}
+            - --port-metrics={{ .Values.service.metricsPort }}
+            {{- end }}
+            {{- if .Values.service.grpcPort }}
+            - --grpc-port={{ .Values.service.grpcPort }}
+            {{- end }}
+            {{- if .Values.service.grpcService }}
+            - --grpc-service-name={{ .Values.service.grpcService }}
+            {{- end }}
+            {{- if .Values.service.grpcTLS }}
+            - --grpc-tls
+            {{- end }}
+            {{- range .Values.backends }}
+            - --backend-url={{ . }}
+            {{- end }}
+            {{- range .Values.grpcBackends }}
+            - --grpc-backend-url={{ . }}
+            {{- end }}
+            {{- if .Values.cache }}
+            - --cache-server={{ .Values.cache }}
+            {{- else if .Values.redis.enabled }}
+            - --cache-server={{ ternary "rediss" "redis" (eq (include "podinfo.redisTLS" .) "true") }}://{{ template "podinfo.fullname" . }}-redis:6379
+            {{- end }}
+            {{- if .Values.cacheOptions.cluster }}
+            - --cache-cluster
+            {{- end }}
+            {{- with .Values.cacheOptions.sentinelPrimary }}
+            - --cache-sentinel-primary={{ . }}
+            {{- end }}
+            {{- if or .Values.cacheOptions.ca.secretName .Values.cacheOptions.ca.configMapName }}
+            - --cache-ca-file=/data/cache-ca/ca.crt
+            {{- else if include "podinfo.redisTLS" . }}
+            - --cache-ca-file=/data/cache-cert/ca.crt
+            {{- end }}
+            {{- if or .Values.cacheOptions.cert.secretName (include "podinfo.redisTLS" .) }}
+            - --cache-cert-path=/data/cache-cert
+            {{- end }}
+            {{- if .Values.jwt.secretName }}
+            - --jwt-key-file=/data/jwt/{{ .Values.jwt.key }}
+            {{- end }}
+            {{- if .Values.jwt.issuer }}
+            - {{ printf "--jwt-issuer=%s" .Values.jwt.issuer | quote }}
+            {{- end }}
+            {{- if .Values.jwt.maxTTL }}
+            - --jwt-max-ttl={{ .Values.jwt.maxTTL }}
+            {{- end }}
+            {{- if .Values.jwt.jwksURL }}
+            - {{ printf "--jwt-jwks-url=%s" .Values.jwt.jwksURL | quote }}
+            {{- end }}
+            {{- if .Values.jwt.audience }}
+            - {{ printf "--jwt-audience=%s" .Values.jwt.audience | quote }}
+            {{- end }}
+            - --level={{ .Values.logLevel }}
+            - --random-delay={{ .Values.faults.delay }}
+            - --random-error={{ .Values.faults.error }}
+            {{- if .Values.faults.unhealthy }}
+            - --unhealthy
+            {{- end }}
+            {{- if .Values.faults.unready }}
+            - --unready
+            {{- end }}
+            {{- if .Values.h2c.enabled }}
+            - --h2c
+            {{- end }}
+            {{- with .Values.config.path }}
+            - --config-path={{ . }}
+            {{- end }}
+            {{- with .Values.config.name }}
+            - --config={{ . }}
+            {{- end }}
+            {{- with .Values.extraArgs }}
+              {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+          {{- if .Values.ui.message }}
+          - name: PODINFO_UI_MESSAGE
+            value: {{ quote .Values.ui.message }}
+          {{- end }}
+          {{- if .Values.ui.logo }}
+          - name: PODINFO_UI_LOGO
+            value: {{ quote .Values.ui.logo }}
+          {{- end }}
+          {{- if .Values.ui.color }}
+          - name: PODINFO_UI_COLOR
+            value: {{ quote .Values.ui.color }}
+          {{- end }}
+          {{- if .Values.backend }}
+          - name: PODINFO_BACKEND_URL
+            value: {{ quote .Values.backend }}
+          {{- end }}
+          {{- $envNames := list }}
+          {{- range .Values.extraEnvs }}
+          {{- $envNames = append $envNames .name }}
+          {{- end }}
+          {{- if not (has "PODINFO_NODE_NAME" $envNames) }}
+          - name: PODINFO_NODE_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: spec.nodeName
+          {{- end }}
+          {{- if .Values.otel.enabled }}
+          {{- include "podinfo.otelEnv" . | nindent 10 }}
+          {{- end }}
+          {{- if .Values.extraEnvs }}
+{{ toYaml .Values.extraEnvs | indent 10 }}
+          {{- end }}
+          {{- with .Values.cacheOptions.credentialsSecretName }}
+          envFrom:
+          - secretRef:
+              name: {{ . }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.httpPort | default 9898 }}
+              protocol: TCP
+              {{- if .Values.service.hostPort }}
+              hostPort: {{ .Values.service.hostPort }}
+              {{- end }}
+            {{- if .Values.tls.enabled }}
+            - name: https
+              containerPort: {{ .Values.tls.port | default 9899 }}
+              protocol: TCP
+              {{- if .Values.tls.hostPort }}
+              hostPort: {{ .Values.tls.hostPort }}
+              {{- end }}
+            {{- end }}
+            {{- if .Values.service.metricsPort }}
+            - name: http-metrics
+              containerPort: {{ .Values.service.metricsPort }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.service.grpcPort }}
+            - name: grpc
+              containerPort: {{ .Values.service.grpcPort }}
+              protocol: TCP
+            {{- end }}
+          {{- if .Values.probes.startup.enable }}
+          startupProbe:
+            exec:
+              command:
+              - podcli
+              - check
+              - http
+              - localhost:{{ .Values.service.httpPort | default 9898 }}{{ include "podinfo.prefix" . }}/healthz
+            {{- with .Values.probes.startup }}
+            initialDelaySeconds: {{ ternary 1 .initialDelaySeconds (kindIs "invalid" .initialDelaySeconds) }}
+            timeoutSeconds: {{ .timeoutSeconds | default 5 }}
+            failureThreshold: {{ .failureThreshold | default 3 }}
+            successThreshold: {{ .successThreshold | default 1 }}
+            periodSeconds: {{ .periodSeconds | default 10 }}
+            {{- end }}
+            {{- end }}
+          livenessProbe:
+            exec:
+              command:
+              - podcli
+              - check
+              - http
+              - localhost:{{ .Values.service.httpPort | default 9898 }}{{ include "podinfo.prefix" . }}/healthz
+            {{- with .Values.probes.liveness }}
+            initialDelaySeconds: {{ ternary 1 .initialDelaySeconds (kindIs "invalid" .initialDelaySeconds) }}
+            timeoutSeconds: {{ .timeoutSeconds | default 5 }}
+            failureThreshold: {{ .failureThreshold | default 3 }}
+            successThreshold: {{ .successThreshold | default 1 }}
+            periodSeconds: {{ .periodSeconds | default 10 }}
+            {{- end }}
+          readinessProbe:
+            exec:
+              command:
+              - podcli
+              - check
+              - http
+              - localhost:{{ .Values.service.httpPort | default 9898 }}{{ include "podinfo.prefix" . }}/readyz
+            {{- with .Values.probes.readiness }}
+            initialDelaySeconds: {{ ternary 1 .initialDelaySeconds (kindIs "invalid" .initialDelaySeconds) }}
+            timeoutSeconds: {{ .timeoutSeconds | default 5 }}
+            failureThreshold: {{ .failureThreshold | default 3 }}
+            successThreshold: {{ .successThreshold | default 1 }}
+            periodSeconds: {{ .periodSeconds | default 10 }}
+            {{- end }}
+          volumeMounts:
+          - name: data
+            mountPath: /data
+          {{- with .Values.extraVolumeMounts }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
+          {{- if .Values.spiffe.enabled }}
+          - name: spiffe-workload-api
+            mountPath: {{ include "podinfo.spiffeSocketDir" . }}
+            readOnly: true
+          {{- else if .Values.tls.enabled }}
+          - name: tls
+            mountPath: {{ .Values.tls.certPath | default "/data/cert" }}
+            readOnly: true
+          {{- end }}
+          {{- if or .Values.cacheOptions.ca.secretName .Values.cacheOptions.ca.configMapName }}
+          - name: cache-ca
+            mountPath: /data/cache-ca
+            readOnly: true
+          {{- end }}
+          {{- if or .Values.cacheOptions.cert.secretName (include "podinfo.redisTLS" .) }}
+          - name: cache-cert
+            mountPath: /data/cache-cert
+            readOnly: true
+          {{- end }}
+          {{- if .Values.jwt.secretName }}
+          - name: jwt
+            mountPath: /data/jwt
+            readOnly: true
+          {{- end }}
+          resources:
+{{ toYaml .Values.resources | indent 12 }}
+    {{- with .Values.podSecurityContext }}
+      securityContext:
+{{ toYaml . | indent 8 }}
+    {{- end }}
+    {{- with .Values.nodeSelector }}
+      nodeSelector:
+{{ toYaml . | indent 8 }}
+    {{- end }}
+    {{- with .Values.affinity }}
+      affinity:
+{{ toYaml . | indent 8 }}
+    {{- end }}
+    {{- with .Values.tolerations }}
+      tolerations:
+{{ toYaml . | indent 8 }}
+    {{- end }}
+    {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+    {{- end }}
+      enableServiceLinks: {{ .Values.enableServiceLinks }}
+      volumes:
+      - name: data
+        {{- with .Values.dataVolume }}
+        {{- toYaml . | nindent 8 }}
+        {{- else }}
+        emptyDir: {}
+        {{- end }}
+      {{- with .Values.extraVolumes }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+      {{- if .Values.spiffe.enabled }}
+      - name: spiffe-workload-api
+        csi:
+          driver: {{ .Values.spiffe.csiDriver }}
+          readOnly: true
+      {{- else if .Values.tls.enabled }}
+      - name: tls
+        secret:
+          secretName: {{ template "podinfo.tlsSecretName" . }}
+      {{- end }}
+      {{- with .Values.cacheOptions.ca }}
+      {{- if .secretName }}
+      - name: cache-ca
+        secret:
+          secretName: {{ .secretName }}
+          items:
+            - key: {{ .key }}
+              path: ca.crt
+      {{- else if .configMapName }}
+      - name: cache-ca
+        configMap:
+          name: {{ .configMapName }}
+          items:
+            - key: {{ .key }}
+              path: ca.crt
+      {{- end }}
+      {{- end }}
+      {{- if .Values.cacheOptions.cert.secretName }}
+      - name: cache-cert
+        secret:
+          secretName: {{ .Values.cacheOptions.cert.secretName }}
+      {{- else if include "podinfo.redisTLS" . }}
+      - name: cache-cert
+        secret:
+          secretName: {{ template "podinfo.fullname" . }}-redis-client
+      {{- end }}
+      {{- with .Values.jwt }}
+      {{- if .secretName }}
+      - name: jwt
+        secret:
+          secretName: {{ .secretName }}
+          items:
+            - key: {{ .key | quote }}
+              path: {{ .key | quote }}
+      {{- end }}
+      {{- end }}
+    {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+{{- toYaml . | nindent 8 }}
+    {{- end }}

@@ -1,0 +1,107 @@
+{{- if .Values.redis.enabled -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ template "podinfo.fullname" . }}-redis
+  namespace: {{ include "podinfo.namespace" . | quote }}
+  labels:
+    app: {{ template "podinfo.fullname" . }}-redis
+spec:
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: {{ template "podinfo.fullname" . }}-redis
+  template:
+    metadata:
+      labels:
+        app: {{ template "podinfo.fullname" . }}-redis
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/redis/config.yaml") . | sha256sum | quote }}
+    spec:
+      serviceAccountName: {{ default (include "podinfo.serviceAccountName" .) .Values.redis.serviceAccountName | quote }}
+      {{- if .Values.redis.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml .Values.redis.imagePullSecrets | nindent 8 }}
+      {{- end }}
+      {{- with .Values.redis.podSecurityContext }}
+      securityContext: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: redis
+          image: "{{ .Values.redis.repository }}:{{ include "podinfo.scalar" .Values.redis.tag }}"
+          imagePullPolicy: IfNotPresent
+          {{- with .Values.redis.securityContext }}
+          securityContext: {{ toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - redis-server
+            - "/redis-config/redis.conf"
+          ports:
+            - name: redis
+              containerPort: 6379
+              protocol: TCP
+          livenessProbe:
+            tcpSocket:
+              port: redis
+            initialDelaySeconds: 5
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command:
+                - redis-cli
+                {{- if include "podinfo.redisTLS" . }}
+                - --tls
+                - --cert
+                - /redis-tls/tls.crt
+                - --key
+                - /redis-tls/tls.key
+                - --cacert
+                - /redis-tls/ca.crt
+                - --sni
+                - {{ template "podinfo.fullname" . }}-redis
+                {{- end }}
+                - ping
+            initialDelaySeconds: 5
+            timeoutSeconds: 5
+          resources:
+            limits:
+              cpu: 1000m
+              memory: 128Mi
+            requests:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - mountPath: /data
+              name: data
+            - mountPath: /redis-config
+              name: config
+            {{- if include "podinfo.redisTLS" . }}
+            - mountPath: /redis-tls
+              name: tls
+              readOnly: true
+            {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: data
+          {{- with .Values.redis.dataVolume }}
+          {{- toYaml . | nindent 10 }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: config
+          configMap:
+            name: {{ template "podinfo.fullname" . }}-redis
+            items:
+              - key: redis.conf
+                path: redis.conf
+        {{- if include "podinfo.redisTLS" . }}
+        - name: tls
+          secret:
+            secretName: {{ template "podinfo.fullname" . }}-redis-tls
+        {{- end }}
+{{- end }}
